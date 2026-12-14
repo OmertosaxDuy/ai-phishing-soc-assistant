@@ -3,6 +3,8 @@ from unittest.mock import patch, Mock
 
 from core.threat_intel import (
     check_domain,
+    check_domain_batch,
+    collect_domain_candidates,
     validate_domain
 )
 
@@ -86,3 +88,52 @@ def test_unknown_domain(mock_get):
     )
 
     assert result["status"] == "unknown"
+
+
+@patch("core.threat_intel.requests.get")
+def test_report_without_analysis_stats_has_unknown_reputation(mock_get):
+    mock_get.return_value.status_code = 200
+    mock_get.return_value.json.return_value = {"data": {"attributes": {}}}
+
+    report = check_domain("example.org", api_key="fake-test-key")
+
+    assert report["status"] == "unknown"
+    assert "malicious" not in report
+
+
+def test_collects_unique_domains_with_header_and_link_roles():
+    candidates = collect_domain_candidates({
+        "from": "Support <team@PUBLIC.example.com>",
+        "reply_to": "help@public.example.com",
+        "return_path": "<bounce@mailer.example.net>",
+        "iocs": {
+            "domains": ["public.example.com", "destination.example.net"],
+            "link_mismatches": [{
+                "displayed_domain": "public.example.com",
+                "actual_domain": "destination.example.net",
+            }],
+        },
+    })
+
+    assert candidates == {
+        "public.example.com": ["Displayed link", "Link IOC", "Reply-To", "Sender"],
+        "mailer.example.net": ["Return-Path"],
+        "destination.example.net": ["Link IOC", "Link destination"],
+    }
+
+
+@patch.dict("os.environ", {"VIRUSTOTAL_API_KEY": "fake-test-key"})
+@patch("core.threat_intel.requests.get")
+def test_batch_skips_reserved_domain_and_stops_on_rate_limit(mock_get):
+    mock_get.return_value.status_code = 429
+
+    reports = check_domain_batch({
+        "sender.example": ["Sender"],
+        "example.org": ["Link destination"],
+        "example.net": ["Reply-To"],
+    })
+
+    assert [report["status"] for report in reports] == ["invalid", "rate_limited"]
+    assert reports[0]["sources"] == ["Sender"]
+    mock_get.assert_called_once()
+    assert mock_get.call_args.args[0].endswith("/domains/example.org")

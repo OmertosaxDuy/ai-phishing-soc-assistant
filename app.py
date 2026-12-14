@@ -1,14 +1,26 @@
 import json
 import streamlit as st
-
+from core.ai_analyzer import AIAnalysisError, OLLAMA_MODEL, analyze_email
 from core.email_parser import parse_email
 from core.risk_scoring import assess_email_risk
-from core.threat_intel import check_domain
+from core.threat_intel import (
+    MAX_DOMAINS_PER_LOOKUP,
+    check_domain_batch,
+    collect_domain_candidates,
+)
+from core.mitre_mapping import map_mitre_attack
+import sqlite3
+from pathlib import Path
+from core.case_manager import ALLOWED_TRANSITIONS, create_case
+from core.case_store import CaseStore
+from core.case_pdf import build_case_pdf
 st.set_page_config(
     page_title="AI Phishing SOC Assistant",
     page_icon="🛡️",
     layout="wide"
 )
+
+CASE_DB_PATH = Path(__file__).resolve().parent / "data" / "cases.sqlite3"
 
 
 def display_list(items, empty_message):
@@ -20,17 +32,61 @@ def display_list(items, empty_message):
     for index, item in enumerate(items, start=1):
         st.code(f"{index}. {item}", language=None)
 
+def render_case_management():
+    st.header("Case Management")
+
+    try:
+        store = CaseStore(CASE_DB_PATH)
+        cases = {case.case_id: case for case in store.list_cases()}
+    except sqlite3.Error:
+        st.error("Could not load saved cases.")
+        return
+
+    if not cases:
+        st.info("Save an email investigation to create the first case.")
+        return
+
+    selected_id = st.selectbox(
+        "Select a case",
+        options=list(cases),
+        format_func=lambda case_id: (
+            f"{cases[case_id].subject or '(No subject)'} [{case_id[:8]}]"
+        ),
+        key="selected_case_id",
+    )
+    case = cases[selected_id]
+
+    st.text(f"Case ID: {case.case_id}")
+    st.text(f"Status: {case.status.value}")
+    st.text(f"Created (UTC): {case.created_at:%Y-%m-%d %H:%M:%S}")
+    st.download_button(
+        label="Download Case PDF",
+        data=build_case_pdf(case),
+        file_name=f"case-{case.case_id}.pdf",
+        mime="application/pdf",
+    )
+
+    for next_status in sorted(ALLOWED_TRANSITIONS[case.status]):
+        if st.button(
+            f"Move to {next_status.value}",
+            key=f"case_status_{case.case_id}_{next_status.name}",
+        ):
+            try:
+                store.update_status(case.case_id, next_status)
+            except (sqlite3.Error, ValueError, KeyError):
+                st.error("Could not update the case. Refresh and try again.")
+            else:
+                st.rerun()
+
 
 def main():
     st.title("🛡️ AI Phishing SOC Assistant")
-    st.caption(
-        "Week 1 — Email Forensics & IOC Extraction"
-    )
+    st.caption("Email Investigation & Case Management")
 
     st.warning(
         "For investigation only. "
         "No URLs or attachments are executed. "
-        "This version does not classify phishing."
+        "AI assessments require analyst review."
     )
 
     st.sidebar.title("SOC Investigation")
@@ -46,9 +102,12 @@ def main():
         """
     )
 
-    st.sidebar.info(
-        "Week 2: Detection Rules & Risk Scoring"
+    page = st.sidebar.radio(
+        "Go to", ("Investigation", "Case Management"), key="navigation"
     )
+    if page == "Case Management":
+        render_case_management()
+        return
 
     uploaded_file = st.file_uploader(
         "Upload suspicious email (.eml)",
@@ -371,136 +430,159 @@ def main():
 
     
     # ---------- THREAT INTELLIGENCE ----------
+    email_hash = result["email_sha256"]
+    if st.session_state.get("vt_email_hash") != email_hash:
+        st.session_state["vt_email_hash"] = email_hash
+        st.session_state["vt_domain_reports"] = {}
+
+    vt_reports = st.session_state.setdefault("vt_domain_reports", {})
     with tab6:
         st.subheader("VirusTotal Threat Intelligence")
-
-        st.info(
-            "Domain lookup is performed only when "
-            "you press the Check Domain Reputation button."
+        st.caption(
+            "VirusTotal receives the selected domain names and can add them "
+            "to its shared dataset. Select public indicators only."
         )
-
-        domains = iocs.get("domains", [])
-
-        if not domains:
-            st.warning(
-                "No domains were extracted from this email."
-            )
-
+        candidates = collect_domain_candidates(result)
+        if not candidates:
+            st.info("No domains were extracted from this email.")
         else:
-            selected_domain = st.selectbox(
-                "Select a domain to investigate",
-                options=domains
+            selected_domains = st.multiselect(
+                "Domains to check",
+                options=sorted(
+                    candidates, key=lambda domain: "Link destination" not in candidates[domain]
+                ),
+                format_func=lambda domain: f"{domain} ({', '.join(candidates[domain])})",
+                max_selections=MAX_DOMAINS_PER_LOOKUP,
+                key=f"vt_domains_{email_hash}",
             )
-
-            st.code(selected_domain, language=None)
-
             if st.button(
-                "Check Domain Reputation",
-                type="primary"
+                "Check Selected Domains",
+                key="check_selected_domains",
+                disabled=not selected_domains,
             ):
-                with st.spinner(
-                    "Checking VirusTotal reputation..."
-                ):
-                    vt_result = check_domain(
-                        selected_domain
+                with st.spinner("Checking VirusTotal reputation..."):
+                    checked = check_domain_batch(
+                        {domain: candidates[domain] for domain in selected_domains}
                     )
+                for report in checked:
+                    domain = report["domain"]
+                    vt_reports.pop(domain, None)
+                    vt_reports[domain] = report
+                if checked[-1]["status"] in {"not_configured", "auth_error", "rate_limited"}:
+                    st.error(checked[-1]["message"])
+                if len(checked) < len(selected_domains):
+                    st.info("The remaining domains were not checked.")
 
-                st.session_state["vt_result"] = vt_result
-                st.session_state["vt_email_hash"] = (
-                    result["email_sha256"]
-                )
-
-            vt_result = st.session_state.get(
-                "vt_result"
+        if vt_reports:
+            st.table(
+                [
+                    {
+                        "Domain": report["domain"],
+                        "Role": ", ".join(report["sources"]),
+                        "Status": report["status"],
+                        "Malicious": report.get("malicious"),
+                        "Suspicious": report.get("suspicious"),
+                        "Detail": report.get("message", ""),
+                    }
+                    for report in vt_reports.values()
+                ]
             )
 
-            if (
-                vt_result
-                and st.session_state.get("vt_email_hash")
-                == result["email_sha256"]
-                and vt_result.get("domain")
-                == selected_domain
-            ):
-                status = vt_result.get("status")
+    domain_reports = list(vt_reports.values())
+    # Preserve the single-report export field for consumers of older reports.
+    vt_result = next(reversed(vt_reports.values()), None)
 
-                if status == "found":
-                    st.success(
-                        "VirusTotal report retrieved."
-                    )
+    for report in domain_reports:
+        if report["status"] != "found" or "Link destination" not in report["sources"]:
+            continue
+        malicious = report.get("malicious") or 0
+        suspicious = report.get("suspicious") or 0
+        if malicious > 0 or suspicious > 0:
+            st.warning(
+                f"VirusTotal flagged link destination {report['domain']} "
+                f"({malicious} malicious, {suspicious} suspicious). Analyst review required."
+            )
 
-                    col1, col2 = st.columns(2)
+    # ---------- AI SOC ANALYSIS ----------
+    st.divider()
+    st.subheader("AI SOC Analysis")
+    st.caption(f"Local model: {OLLAMA_MODEL}")
 
-                    col1.metric(
-                        "Malicious",
-                        vt_result.get("malicious", 0)
-                    )
+    saved_ai = st.session_state.get("ai_analysis")
+    if saved_ai and (
+        saved_ai["email_hash"] != email_hash
+        or saved_ai.get("domain_reputation") != domain_reports
+    ):
+        st.session_state.pop("ai_analysis", None)
+        saved_ai = None
 
-                    col2.metric(
-                        "Suspicious",
-                        vt_result.get("suspicious", 0)
-                    )
+    if st.button("Analyze with AI", key="analyze_with_ai"):
+        st.session_state.pop("ai_analysis", None)
+        saved_ai = None
 
-                    st.json(vt_result)
+        try:
+            with st.spinner("Analyzing with local Ollama..."):
+                analysis = analyze_email(result, assessment, domain_reports or None)
+        except AIAnalysisError as error:
+            st.error(str(error))
+        else:
+            saved_ai = {
+                "email_hash": email_hash,
+                "domain_reputation": domain_reports,
+                "output": analysis.model_dump(mode="json"),
+            }
+            st.session_state["ai_analysis"] = saved_ai
 
-                    if (
-                        vt_result.get("malicious", 0) > 0
-                        or vt_result.get("suspicious", 0) > 0
-                    ):
-                        st.warning(
-                            "Security engines flagged "
-                            "this domain. Analyst review required."
-                        )
+    if saved_ai:
+        ai_output = saved_ai["output"]
+        verdict_col, confidence_col = st.columns(2)
+        verdict_col.metric("AI Verdict", ai_output["verdict"])
+        confidence_col.metric("AI Confidence", ai_output["confidence"])
+        st.warning("Analyst review required.")
+        st.text(ai_output["summary"])
 
-                elif status == "invalid":
-                    st.warning(
-                        "This is an invalid or reserved "
-                        "sample domain. No API call was made."
-                    )
-
-                elif status == "not_configured":
-                    st.info(
-                        "VirusTotal API key is not configured."
-                    )
-
-                elif status == "unknown":
-                    st.warning(
-                        "No existing VirusTotal report. "
-                        "The domain's safety is unknown."
-                    )
-
-                elif status == "rate_limited":
-                    st.error(
-                        "VirusTotal quota exceeded. "
-                        "Try again later."
-                    )
-
-                else:
-                    st.error(
-                        "VirusTotal lookup failed."
-                    )
-
-
+        with st.expander("AI Evidence and Recommendations"):
+            st.markdown("**Evidence**")
+            display_list(ai_output["evidence"], "No evidence cited.")
+            st.markdown("**MITRE ATT&CK**")
+            display_list(ai_output["mitre_attack"], "No technique suggested.")
+            st.markdown("**Recommendations**")
+            display_list(ai_output["recommendations"], "No recommendations.")
     # ---------- EXPORT ----------
+
+    mitre_mapping = map_mitre_attack(assessment)
+    st.subheader("MITRE ATT&CK Candidates")
+    if not mitre_mapping:
+        st.info("No technique candidate matched the detection rules.")
+
+    for candidate in mitre_mapping:
+        rules = ", ".join(candidate["evidence_rule_ids"])
+        st.text(f"{candidate['technique_id']} - {candidate['name']} ({rules})")
+
     st.divider()
 
     st.subheader("Export Investigation")
 
-    # Retrieve the VirusTotal result from session state
-    vt_result = st.session_state.get("vt_result")
-
-    # Only include a result associated with
-    # the currently uploaded email.
-    if (
-      st.session_state.get("vt_email_hash")
-      != result["email_sha256"]
-    ):
-      vt_result = None
-
     investigation_report = {
         "email_analysis": result,
         "risk_assessment": assessment,
-        "threat_intelligence": vt_result
+        "threat_intelligence": vt_result,
+        "domain_reputation": domain_reports,
+        "mitre_mapping": mitre_mapping,
+        "ai_analysis": (
+            {"model": OLLAMA_MODEL, **saved_ai["output"]} if saved_ai else None
+        ),
     }
+
+    if st.button("Save Investigation as Case", key="save_investigation_as_case"):
+        case = create_case(investigation_report)
+        try:
+            CaseStore(CASE_DB_PATH).add_case(case)
+        except sqlite3.Error:
+            st.error("Could not save the case.")
+        else:
+            st.success(f"Case saved: {case.case_id}")
+
     json_result = json.dumps(
         investigation_report,
         indent=4,
@@ -512,11 +594,6 @@ def main():
         data=json_result,
         file_name="investigation_report.json",
         mime="application/json"
-    )
-
-    st.caption(
-        "Week 1 completed: Email parsing "
-        "and IOC extraction."
     )
 
 

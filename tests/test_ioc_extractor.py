@@ -53,6 +53,7 @@ def test_html_link_mismatch():
     assert mismatch["actual_domain"] == "fake.example"
 
     assert mismatch["displayed_domain"] == "real.example"
+    assert result["link_destination_domains"] == ["fake.example"]
 
 
 def test_no_mismatch():
@@ -65,3 +66,12 @@ def test_no_mismatch():
     result = extract_iocs(html=html)
 
     assert len(result["link_mismatches"]) == 0
+
+
+def test_link_destinations_include_plain_urls_and_html_targets():
+    result = extract_iocs(
+        text="Visit https://plain.example/report.",
+        html='<a href="https://hidden.example/report">Report</a>',
+    )
+
+    assert result["link_destination_domains"] == ["plain.example", "hidden.example"]

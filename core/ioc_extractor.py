@@ -157,6 +157,11 @@ def extract_iocs(text="", html=""):
         for url in urls
         if (domain := get_domain(url))
     ])
+    link_destination_domains = unique([
+        domain
+        for url in plain_urls + html_urls
+        if (domain := get_domain(url))
+    ])
 
     ips = unique(
         extract_ips(text)
@@ -171,6 +176,7 @@ def extract_iocs(text="", html=""):
     return {
         "urls": urls,
         "domains": domains,
+        "link_destination_domains": link_destination_domains,
         "ips": ips,
         "link_mismatches": mismatches
     }

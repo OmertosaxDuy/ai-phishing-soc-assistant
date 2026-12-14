@@ -7,3 +7,4 @@ __pycache__/
 .vscode/
 app_week1_backup.py
 app_week2.py
+/data/cases.sqlite3*
